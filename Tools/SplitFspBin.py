@@ -341,6 +341,8 @@ def AlignPtr (offset, alignment = 8):
     return (offset + alignment - 1) & ~(alignment - 1)
 
 def Bytes2Val (bytes):
+    if len(bytes) == 0:
+        return 0
     return reduce(lambda x,y: (x<<8)|y,  bytes[::-1] )
 
 def Val2Bytes (value, blen):
@@ -451,9 +453,12 @@ class FirmwareFile:
     def ParseFfs(self):
         ffssize = len(self.FfsData)
         offset  = sizeof(self.FfsHdr)
-        if self.FfsHdr.Name != '\xff' * 16:
+        if self.FfsHdr.Name != b'\xff' * 16:
             while offset < (ffssize - sizeof (EFI_COMMON_SECTION_HEADER)):
                 sechdr = EFI_COMMON_SECTION_HEADER.from_buffer (self.FfsData, offset)
+                if int(sechdr.Size) < sizeof(EFI_COMMON_SECTION_HEADER) or \
+                   offset + int(sechdr.Size) > ffssize:
+                    break
                 sec = Section (offset, self.FfsData[offset:offset + int(sechdr.Size)])
                 self.SecList.append(sec)
                 offset += int(sechdr.Size)
@@ -480,8 +485,11 @@ class FirmwareVolume:
         offset = AlignPtr(offset)
         while offset < (fvsize - sizeof (EFI_FFS_FILE_HEADER)):
             ffshdr = EFI_FFS_FILE_HEADER.from_buffer (self.FvData, offset)
-            if (ffshdr.Name == '\xff' * 16) and (int(ffshdr.Size) == 0xFFFFFF):
+            if (ffshdr.Name == b'\xff' * 16) and (int(ffshdr.Size) == 0xFFFFFF):
                 offset = fvsize
+            elif int(ffshdr.Size) < sizeof(EFI_FFS_FILE_HEADER) or \
+                 offset + int(ffshdr.Size) > fvsize:
+                break
             else:
                 ffs = FirmwareFile (offset, self.FvData[offset:offset + int(ffshdr.Size)])
                 # check if there is child fv
@@ -537,10 +545,11 @@ class FspImage:
                 patch = patch & 0xFFFFFF
             if (patch < self.Fih.ImageSize) and (patch + sizeof(c_uint32) <= self.Fih.ImageSize):
                 offset = patch + self.Offset
-                value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint32)])
-                value += delta
-                fdbin[offset:offset+sizeof(c_uint32)] = Val2Bytes(value, sizeof(c_uint32))
-                applied += 1
+                if offset + sizeof(c_uint32) <= len(fdbin):
+                    value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint32)])
+                    value += delta
+                    fdbin[offset:offset+sizeof(c_uint32)] = Val2Bytes(value, sizeof(c_uint32))
+                    applied += 1
             count += 1
         # Don't count the FSP base address patch entry appended at the end
         if count != 0:
@@ -566,6 +575,9 @@ class FirmwareDevice:
             fvh = EFI_FIRMWARE_VOLUME_HEADER.from_buffer (self.FdData, offset)
             if b'_FVH' != fvh.Signature:
                 raise Exception("ERROR: Invalid FV header !")
+            if fvh.FvLength < sizeof(EFI_FIRMWARE_VOLUME_HEADER) or \
+               offset + fvh.FvLength > fdsize:
+                break
             fv = FirmwareVolume (offset, self.FdData[offset:offset + fvh.FvLength])
             fv.ParseFv ()
             self.FvList.append(fv)
@@ -607,13 +619,19 @@ class FirmwareDevice:
                 offset += fih.HeaderLength
                 offset = AlignPtr(offset, 4)
                 plist  = []
-                while True:
+                while offset < (len(self.FdData) - sizeof(FSP_COMMON_HEADER)):
                     fch = FSP_COMMON_HEADER.from_buffer (self.FdData, offset)
                     if b'FSPP' != fch.Signature:
+                        if fch.HeaderLength < sizeof(FSP_COMMON_HEADER):
+                            break
                         offset += fch.HeaderLength
                         offset = AlignPtr(offset, 4)
                     else:
+                        if offset + sizeof(FSP_PATCH_TABLE) > len(self.FdData):
+                            break
                         fspp = FSP_PATCH_TABLE.from_buffer (self.FdData, offset)
+                        if offset + sizeof(fspp) + sizeof(c_uint32) * fspp.PatchEntryNum > len(self.FdData):
+                            break
                         offset += sizeof(fspp)
                         pdata  = (c_uint32 * fspp.PatchEntryNum).from_buffer(self.FdData, offset)
                         plist  = list(pdata)
@@ -677,7 +695,12 @@ class PeTeImage:
         offset = roffset
         while offset < roffset + rsize:
             offset = AlignPtr(offset, 4)
+            if offset + sizeof(PE_RELOC_BLOCK_HEADER) > len(self.Data):
+                break
             blkhdr = PE_RELOC_BLOCK_HEADER.from_buffer(self.Data, offset)
+            if blkhdr.BlockSize < sizeof(PE_RELOC_BLOCK_HEADER) or \
+               offset + blkhdr.BlockSize > len(self.Data):
+                break
             offset += sizeof(blkhdr)
             # Read relocation type,offset pairs
             rlen  = blkhdr.BlockSize - sizeof(PE_RELOC_BLOCK_HEADER)
@@ -705,16 +728,18 @@ class PeTeImage:
         for (rtype, roff) in self.RelocList:
             if rtype == 3: # IMAGE_REL_BASED_HIGHLOW
                 offset = roff + self.Offset
-                value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint32)])
-                value += delta
-                fdbin[offset:offset+sizeof(c_uint32)] = Val2Bytes(value, sizeof(c_uint32))
-                count += 1
+                if offset + sizeof(c_uint32) <= len(fdbin):
+                    value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint32)])
+                    value += delta
+                    fdbin[offset:offset+sizeof(c_uint32)] = Val2Bytes(value, sizeof(c_uint32))
+                    count += 1
             elif rtype == 10: # IMAGE_REL_BASED_DIR64
                 offset = roff + self.Offset
-                value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint64)])
-                value += delta
-                fdbin[offset:offset+sizeof(c_uint64)] = Val2Bytes(value, sizeof(c_uint64))
-                count += 1
+                if offset + sizeof(c_uint64) <= len(fdbin):
+                    value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint64)])
+                    value += delta
+                    fdbin[offset:offset+sizeof(c_uint64)] = Val2Bytes(value, sizeof(c_uint64))
+                    count += 1
             else:
                 raise Exception('ERROR: Unknown relocation type %d !' % rtype)
 
@@ -731,8 +756,9 @@ class PeTeImage:
                 offset += EFI_IMAGE_OPTIONAL_HEADER32.ImageBase.offset
                 size    = EFI_IMAGE_OPTIONAL_HEADER32.ImageBase.size
 
-        value  = Bytes2Val(fdbin[offset:offset+size]) + delta
-        fdbin[offset:offset+size] = Val2Bytes(value, size)
+        if offset + size <= len(fdbin):
+            value  = Bytes2Val(fdbin[offset:offset+size]) + delta
+            fdbin[offset:offset+size] = Val2Bytes(value, size)
 
         return count
 
