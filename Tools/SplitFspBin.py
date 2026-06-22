@@ -454,6 +454,8 @@ class FirmwareFile:
         if self.FfsHdr.Name != '\xff' * 16:
             while offset < (ffssize - sizeof (EFI_COMMON_SECTION_HEADER)):
                 sechdr = EFI_COMMON_SECTION_HEADER.from_buffer (self.FfsData, offset)
+                if int(sechdr.Size) < sizeof(EFI_COMMON_SECTION_HEADER):
+                    raise Exception("ERROR: Invalid section size !")
                 sec = Section (offset, self.FfsData[offset:offset + int(sechdr.Size)])
                 self.SecList.append(sec)
                 offset += int(sechdr.Size)
@@ -471,7 +473,9 @@ class FirmwareVolume:
         self.FfsList  = []
         self.ChildFvList  = []
 
-    def ParseFv(self):
+    def ParseFv(self, depth=0):
+        if depth > 32:
+             raise Exception("ERROR: Maximum FV nesting depth exceeded !")
         fvsize = len(self.FvData)
         if self.FvExtHdr:
             offset = self.FvHdr.ExtHeaderOffset + self.FvExtHdr.ExtHeaderSize
@@ -480,6 +484,8 @@ class FirmwareVolume:
         offset = AlignPtr(offset)
         while offset < (fvsize - sizeof (EFI_FFS_FILE_HEADER)):
             ffshdr = EFI_FFS_FILE_HEADER.from_buffer (self.FvData, offset)
+            if int(ffshdr.Size) < sizeof(EFI_FFS_FILE_HEADER):
+                raise Exception("ERROR: Invalid FFS file size !")
             if (ffshdr.Name == '\xff' * 16) and (int(ffshdr.Size) == 0xFFFFFF):
                 offset = fvsize
             else:
@@ -501,9 +507,13 @@ class FirmwareVolume:
                             csoffset = AlignPtr(csoffset, 4)
                 if (childfvfound):
                     childfvoffset = csoffset + sizeof (EFI_COMMON_SECTION_HEADER)
+                    if childfvoffset + sizeof(EFI_FIRMWARE_VOLUME_HEADER) > len(self.FvData):
+                        raise Exception("ERROR: Invalid child FV offset !")
                     childfvhdr = EFI_FIRMWARE_VOLUME_HEADER.from_buffer (self.FvData, childfvoffset)
+                    if int(childfvhdr.FvLength) < sizeof(EFI_FIRMWARE_VOLUME_HEADER):
+                        raise Exception("ERROR: Invalid child FV length !")
                     childfv = FirmwareVolume (childfvoffset, self.FvData[childfvoffset:childfvoffset + int(childfvhdr.FvLength)])
-                    childfv.ParseFv ()
+                    childfv.ParseFv (depth + 1)
                     self.ChildFvList.append(childfv)
                 else:
                     ffs.ParseFfs()
@@ -537,6 +547,8 @@ class FspImage:
                 patch = patch & 0xFFFFFF
             if (patch < self.Fih.ImageSize) and (patch + sizeof(c_uint32) <= self.Fih.ImageSize):
                 offset = patch + self.Offset
+                if offset + sizeof(c_uint32) > len(fdbin):
+                    raise Exception('ERROR: Patch offset out of range !')
                 value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint32)])
                 value += delta
                 fdbin[offset:offset+sizeof(c_uint32)] = Val2Bytes(value, sizeof(c_uint32))
@@ -566,6 +578,8 @@ class FirmwareDevice:
             fvh = EFI_FIRMWARE_VOLUME_HEADER.from_buffer (self.FdData, offset)
             if b'_FVH' != fvh.Signature:
                 raise Exception("ERROR: Invalid FV header !")
+            if fvh.FvLength < sizeof(EFI_FIRMWARE_VOLUME_HEADER):
+                raise Exception("ERROR: Invalid FV length !")
             fv = FirmwareVolume (offset, self.FdData[offset:offset + fvh.FvLength])
             fv.ParseFv ()
             self.FvList.append(fv)
@@ -705,12 +719,16 @@ class PeTeImage:
         for (rtype, roff) in self.RelocList:
             if rtype == 3: # IMAGE_REL_BASED_HIGHLOW
                 offset = roff + self.Offset
+                if offset + sizeof(c_uint32) > len(fdbin):
+                    raise Exception('ERROR: Rebase offset out of range !')
                 value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint32)])
                 value += delta
                 fdbin[offset:offset+sizeof(c_uint32)] = Val2Bytes(value, sizeof(c_uint32))
                 count += 1
             elif rtype == 10: # IMAGE_REL_BASED_DIR64
                 offset = roff + self.Offset
+                if offset + sizeof(c_uint64) > len(fdbin):
+                    raise Exception('ERROR: Rebase offset out of range !')
                 value  = Bytes2Val(fdbin[offset:offset+sizeof(c_uint64)])
                 value += delta
                 fdbin[offset:offset+sizeof(c_uint64)] = Val2Bytes(value, sizeof(c_uint64))
@@ -731,6 +749,8 @@ class PeTeImage:
                 offset += EFI_IMAGE_OPTIONAL_HEADER32.ImageBase.offset
                 size    = EFI_IMAGE_OPTIONAL_HEADER32.ImageBase.size
 
+        if offset + size > len(fdbin):
+            raise Exception('ERROR: Rebase ImageBase offset out of range !')
         value  = Bytes2Val(fdbin[offset:offset+size]) + delta
         fdbin[offset:offset+size] = Val2Bytes(value, size)
 
